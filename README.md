@@ -1,6 +1,6 @@
 # slh-dsa-keccak-256s
 
-Key generation, signing and verification for `SlhDsaKeccakSigner.sol`, in Rust. The tree hashing runs on the CPU cores, and with `--gpu` on an OpenCL device beside them.
+Key generation, signing and verification for [`SlhDsaKeccakSigner.sol`](src/SlhDsaKeccakSigner.sol), in Rust. The tree hashing runs on the CPU cores, and with `--gpu` on an OpenCL device beside them.
 
 The scheme is SLH-DSA-SHAKE-256s (FIPS 205) with every SHAKE256 call replaced by keccak256, over a bare 32-byte hash. It differs from the standard's parameter set in three places, listed [below](#where-it-leaves-fips-205). A signature is 29,792 bytes and costs about 3.3 million hash calls to make and about 4,400 to check.
 
