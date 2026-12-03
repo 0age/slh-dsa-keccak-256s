@@ -1,0 +1,43 @@
+[package]
+name = "slh-dsa-keccak"
+version = "0.1.0"
+edition = "2021"
+description = "Key generation, signing and verification for SlhDsaKeccakSigner, with the tree hashing optionally on OpenCL"
+license = "MIT"
+
+[lib]
+name = "slh_dsa_keccak"
+path = "src/lib.rs"
+
+[[bin]]
+name = "slh-dsa-keccak"
+path = "src/main.rs"
+
+[[example]]
+name = "profile"
+required-features = ["opencl"]
+
+[features]
+# The OpenCL backend (`--gpu`, `--device`, `devices`). Needs an OpenCL runtime to build and run.
+opencl = ["dep:ocl"]
+
+[dependencies]
+argon2 = { version = "0.6.0", features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+getrandom = "0.2"
+ocl = { version = "0.19", optional = true }
+rayon = "1"
+rpassword = "7.5.5"
+serde_json = "1"
+zeroize = "1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fips205_check)"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[dev-dependencies]
+slh-dsa = "0.2.0"

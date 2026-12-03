@@ -1,0 +1,17 @@
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+libs = ["lib"]
+# The contract tests read the vectors in testdata/: one written by the Go
+# signer the contract shipped with, one by this repository's OpenCL signer.
+fs_permissions = [{ access = "read", path = "testdata" }]
+solc = "0.8.38"
+evm_version = "osaka"
+optimizer = true
+optimizer_runs = 200
+bytecode_hash = "none"
+cbor_metadata = false
+
+[fmt]
+line_length = 120

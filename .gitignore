@@ -1,0 +1,10 @@
+# Foundry
+cache/
+out/
+broadcast/
+
+# Rust
+target/
+
+# Key files hold the secret seeds in the clear.
+*.key.json
