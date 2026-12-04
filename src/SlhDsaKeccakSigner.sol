@@ -269,7 +269,7 @@ contract SlhDsaKeccakSigner {
     // R is chosen by the signer and makes the digest unpredictable before signing. PK.seed and
     // PK.root bind the digest to this key, so a digest computed for one key is useless for another.
     function _messageDigest(bytes32 seed, bytes32 root, bytes32 hash, bytes calldata signature)
-        private
+        internal
         pure
         returns (uint256 digestHigh, uint256 digestLow)
     {
@@ -306,7 +306,7 @@ contract SlhDsaKeccakSigner {
     // leaf's secret and its 14 siblings. This function hashes each revealed secret into its leaf,
     // climbs to that tree's root, and compresses the 22 roots into the FORS public key.
     function _forsPublicKey(bytes32 seed, uint256 digestHigh, uint256 digestLow, uint256 keyPairAddress, uint256 offset)
-        private
+        internal
         pure
         returns (bytes32 publicKey)
     {
@@ -426,7 +426,7 @@ contract SlhDsaKeccakSigner {
     // revealed value forward, which is why three checksum digits are signed too: raising any
     // message digit lowers the checksum, and lowering a checksum digit means stepping backward.
     function _wotsPublicKey(bytes32 seed, uint256 keyPairAddress, bytes32 message, uint256 offset)
-        private
+        internal
         pure
         returns (bytes32 publicKey)
     {
@@ -523,7 +523,7 @@ contract SlhDsaKeccakSigner {
     // index says whether the path's node at height z - 1 was a left child (0) or a right child
     // (1). For FORS the tree number sits above bit 13 and so never affects a left/right choice.
     function _climb(bytes32 seed, uint256 nodeAddress, uint256 index, bytes32 node, uint256 offset, uint256 height)
-        private
+        internal
         pure
         returns (bytes32 root)
     {
