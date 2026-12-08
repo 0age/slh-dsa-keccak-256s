@@ -6,8 +6,10 @@
 //! there before returning it.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use rayon::prelude::*;
+use rayon::ThreadPool;
 
 use crate::scheme::{
     fors_leaf_pair, fors_tree_address, merkle_level, wots_public_key, Hash, Material, Selection, Tweak, FORS_HEIGHT,
@@ -27,6 +29,13 @@ pub trait Backend {
     /// The leaves of the 8 XMSS trees on `selection`'s path and the 22 FORS
     /// authentication paths.
     fn material(&mut self, secret_seed: &Hash, public_seed: &Hash, selection: &Selection) -> Result<Material, Error>;
+
+    /// The threads this backend hashes on the CPU with, when they are not
+    /// rayon's global ones. `Signer` runs the second computation on them
+    /// while `material` runs, so the two share one set of threads.
+    fn cpu_pool(&self) -> Option<Arc<ThreadPool>> {
+        None
+    }
 }
 
 /// Every core of the machine, through rayon.
