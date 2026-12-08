@@ -178,7 +178,7 @@ contract SlhDsaKeccakSigner {
     //    17    return ht_verify(PK_FORS, SIG_HT, ...)              the loop and the comparison
     //
     // `view`, not `pure`, only because reading an immutable is a read of the contract's code.
-    function _isSignedByKey(bytes32 hash, bytes calldata signature) private view returns (bool) {
+    function _isSignedByKey(bytes32 hash, bytes calldata signature) internal view returns (bool) {
         // Algorithm 20 lines 1-3. After this check every calldataload below reads inside the
         // signature: the highest offset read is 29792 - 32. (A calldataload past the end of
         // calldata would return zeros, not revert, so this check is what rules that out.)
@@ -274,20 +274,23 @@ contract SlhDsaKeccakSigner {
         returns (uint256 digestHigh, uint256 digestLow)
     {
         // Memory-safe: it writes only at and after the free memory pointer, which it leaves
-        // unchanged, so the 129 bytes are scratch that later code may overwrite.
+        // unchanged, so the 129 bytes are scratch that later code may overwrite. Every byte of
+        // [buffer, buffer + 0x81) is written before hashing, so dirty scratch memory cannot affect
+        // either digest word.
         assembly ("memory-safe") {
             // The free memory pointer: the first byte Solidity has not allocated.
             let buffer := mload(0x40)
             // buffer[0x00, 0x20) = R, the first 32 bytes of the signature. The caller checked
             // the signature's length, so these bytes exist.
-            calldatacopy(buffer, signature.offset, 0x20)
+            mstore(buffer, calldataload(signature.offset))
             // buffer[0x20, 0x40) = PK.seed.
             mstore(add(buffer, 0x20), seed)
             // buffer[0x40, 0x60) = PK.root.
             mstore(add(buffer, 0x40), root)
             // buffer[0x60, 0x80) = the 32-byte hash being verified.
             mstore(add(buffer, 0x60), hash)
-            // buffer[0x80] = 0x00, the counter byte. mstore8 writes exactly one byte.
+            // buffer[0x80] = 0x00, the counter byte. mstore8 writes exactly one byte; bytes at
+            // 0x81..0x9f are outside the 0x81-byte keccak256 range below.
             mstore8(add(buffer, 0x80), 0)
             // First hash over all 0x81 = 129 bytes.
             digestHigh := keccak256(buffer, 0x81)
@@ -310,109 +313,109 @@ contract SlhDsaKeccakSigner {
         pure
         returns (bytes32 publicKey)
     {
-        // seed ‖ ADRS ‖ the 22 roots, kept across the calls to _climb, which use memory past it.
+        // Memory-safe: allocates 0x300 bytes at the free memory pointer for T_k while _climb uses
+        // memory past it as scratch, then restores the free memory pointer before returning so
+        // subsequent calls reuse the same low memory region without expanding memory.
         //
-        // This is the T_k input, 32 + 32 + 22 * 32 = 768 = 0x300 bytes, laid out as:
-        //   roots[0x000, 0x020)  PK.seed            written here
-        //   roots[0x020, 0x040)  ADRS (FORS_ROOTS)  written after the loop
-        //   roots[0x040, 0x300)  root of tree 0..21 written one per iteration
-        // Unlike the other helpers this one moves the free memory pointer past its buffer. It
-        // must: the leaf hash below and _climb both use the memory at the free pointer as scratch,
-        // and would otherwise overwrite the roots collected so far.
-        uint256 roots;
+        // T_k input layout, 32 + 32 + 22 * 32 = 768 = 0x300 bytes:
+        //   rootsBuffer[0x000, 0x020)  PK.seed            written once below
+        //   rootsBuffer[0x020, 0x040)  ADRS (FORS_ROOTS)  written once below
+        //   rootsBuffer[0x040, 0x300)  root of tree 0..21 written one per iteration
+        uint256 rootsBuffer;
         assembly ("memory-safe") {
-            // Allocate 0x300 bytes at the free memory pointer.
-            roots := mload(0x40)
-            mstore(0x40, add(roots, 0x300))
-            // roots[0x000, 0x020) = PK.seed.
-            mstore(roots, seed)
+            // Reserve 0x300 bytes at the free memory pointer so _climb writes past rootsBuffer.
+            rootsBuffer := mload(0x40)
+            mstore(0x40, add(rootsBuffer, 0x300))
+            // rootsBuffer[0x000, 0x020) = PK.seed.
+            mstore(rootsBuffer, seed)
+            // Algorithm 17 lines 21-24: ADRS for T_k is type FORS_ROOTS with the same tree and
+            // key pair, and zero in words 2 and 3. keyPairAddress has a zero type field, so OR
+            // sets it cleanly.
+            mstore(add(rootsBuffer, 0x20), or(keyPairAddress, TYPE_FORS_ROOTS))
         }
         // The ADRS for every F and H call inside the FORS trees: type FORS_TREE, with the tree
         // and key pair from the caller. Words 2 and 3 (height and index) are zero here and are
-        // OR-ed in per call.
+        // filled per call.
         uint256 treeAddress = keyPairAddress | TYPE_FORS_TREE;
-        // Algorithm 17 lines 3-20, once per FORS tree.
-        for (uint256 tree = 0; tree < FORS_TREES; tree++) {
-            // base_2b (Algorithm 4): the tree's leaf is 14 bits of the digest, most significant first.
-            //
-            // Algorithm 17 line 1, indices = base_2b(md, 14, 22), computed one index at a time.
-            // md is digest bytes 0..38, read as a stream of 312 bits with bit 0 the most
-            // significant bit of byte 0. Tree t takes stream bits [14t, 14t + 14). The last tree
-            // ends at bit 308; stream bits 308..311 are unused.
-            //
-            // Stream bit s is bit (255 - s) of digestHigh for s < 256, and bit (511 - s) of
-            // digestLow for s >= 256. bitOffset takes the values 0, 14, ..., 294.
-            uint256 bitOffset = tree * FORS_HEIGHT;
+        // Write cursor for the 22 recovered tree roots inside rootsBuffer[0x040, 0x300).
+        uint256 rootTarget;
+        assembly ("memory-safe") {
+            rootTarget := add(rootsBuffer, 0x40)
+        }
+        // Algorithm 17 lines 3-20, once per FORS tree. `digestHigh` (256 bits) and `digestLow`
+        // (top 52 bits) are shifted left in place as each 14-bit leaf index is consumed from the
+        // most significant bits.
+        for (uint256 tree = 0; tree < FORS_TREES;) {
+            // base_2b (Algorithm 4): stream 14-bit leaf indices MSB-first from digest bytes 0..38
+            // (308 bits total across 22 trees; bits 308..311 of digest byte 38 are unused).
             uint256 leaf;
-            if (bitOffset <= 242) {
-                // Trees 0..17 (bitOffset 0..238): all 14 bits are in digestHigh, since
-                // bitOffset + 14 <= 256. The field's lowest bit is stream bit bitOffset + 13,
-                // which is digestHigh bit 255 - (bitOffset + 13) = 242 - bitOffset. Shifting
-                // right by that puts the field in the low 14 bits, with bits to its left still
-                // above it; the mask below removes those.
-                leaf = digestHigh >> (242 - bitOffset);
-            } else if (bitOffset < 256) {
-                // Tree 18 only (bitOffset 252): the field is the low 4 bits of digestHigh
-                // followed by the top 10 bits of digestLow. In general the field has
-                // (256 - bitOffset) bits in digestHigh and (bitOffset - 242) bits in digestLow.
-                //   digestHigh << (bitOffset - 242)   moves its low bits up to make room: by 10
-                //   digestLow >> (498 - bitOffset)    brings its top (bitOffset - 242) bits down
-                //                                     to the bottom: 256 - 10 = 246
-                // Bits of digestHigh above the field survive the left shift only above bit 13
-                // and are removed by the mask below.
-                leaf = (digestHigh << (bitOffset - 242)) | (digestLow >> (498 - bitOffset));
-            } else {
-                // Trees 19..21 (bitOffset 266, 280, 294): all 14 bits are in digestLow. The
-                // field's lowest bit is stream bit bitOffset + 13, which is digestLow bit
-                // 511 - (bitOffset + 13) = 498 - bitOffset (232, 218, 204).
-                leaf = digestLow >> (498 - bitOffset);
+            assembly ("memory-safe") {
+                switch lt(tree, 18)
+                case 1 {
+                    // Trees 0..17: all 14 bits sit in the top 14 bits of digestHigh
+                    // (18 * 14 = 252 bits consumed from digestHigh, leaving 4 bits at the top).
+                    leaf := shr(242, digestHigh)
+                    // Shift left by 14 bits to advance to the next tree's index.
+                    digestHigh := shl(14, digestHigh)
+                }
+                default {
+                    switch eq(tree, 18)
+                    case 1 {
+                        // Tree 18 straddles the 256-bit word boundary: its top 4 bits are the last
+                        // 4 unconsumed bits at the MSB of digestHigh (shifted down to bits
+                        // 13..10), and its low 10 bits are the top 10 bits of digestLow.
+                        leaf := or(shl(10, shr(252, digestHigh)), shr(246, digestLow))
+                        // Shift digestLow left by the 10 consumed bits so tree 19 starts at MSB.
+                        digestLow := shl(10, digestLow)
+                    }
+                    default {
+                        // Trees 19..21: all 14 bits sit in the top 14 bits of digestLow
+                        // (10 + 3 * 14 = 52 bits consumed from digestLow).
+                        leaf := shr(242, digestLow)
+                        // Shift left by 14 bits to advance to the next tree's index.
+                        digestLow := shl(14, digestLow)
+                    }
+                }
             }
-            // The index counts leaves across all the trees: tree * 2^14 + leaf.
-            //
-            // `leaf & 0x3fff` keeps the 14-bit field. FIPS 205 numbers FORS nodes across all 22
-            // trees at once: leaf j of tree t is leaf t * 2^14 + j (Algorithm 17 line 6). The
-            // two terms share no bits, so `|` is `+`. index < 22 * 2^14 < 2^19, so it fits ADRS
-            // word 3 (32 bits).
-            uint256 index = (tree << FORS_HEIGHT) | (leaf & 0x3fff);
+            // Global FORS leaf index = tree * 2^14 + leaf (Algorithm 17 line 6). `leaf` is strictly
+            // 14 bits (< 2^14) and `tree < 22`, so `index < 22 * 2^14 = 360,448 < 2^19`, fitting
+            // strictly inside ADRS word 3 (bits 0..31) with no overlap into word 2.
+            uint256 index = (tree << FORS_HEIGHT) | leaf;
 
             // Algorithm 17 lines 4-7: node = F(PK.seed, ADRS, sk), where sk is the revealed
-            // secret, the first word of this tree's part of the signature. The ADRS has tree
-            // height 0 (word 2 left zero) and tree index `index` (word 3).
+            // secret, the first word of this tree's part of the signature.
             bytes32 node;
             assembly ("memory-safe") {
-                // Scratch at the free memory pointer, which is past `roots`.
-                let buffer := mload(0x40)
-                // buffer[0x00, 0x20) = PK.seed.
-                mstore(buffer, seed)
-                // buffer[0x20, 0x40) = ADRS: FORS_TREE, height 0, index in the low 32 bits.
-                mstore(add(buffer, 0x20), or(treeAddress, index))
-                // buffer[0x40, 0x60) = the revealed secret, read from the signature.
-                mstore(add(buffer, 0x40), calldataload(offset))
-                // F: 96 bytes.
-                node := keccak256(buffer, 0x60)
+                // Scratch at the free memory pointer, which is past rootsBuffer.
+                let hashBuffer := mload(0x40)
+                // hashBuffer[0x00, 0x20) = PK.seed.
+                mstore(hashBuffer, seed)
+                // hashBuffer[0x20, 0x40) = ADRS: FORS_TREE, height 0, global leaf index in word 3.
+                mstore(add(hashBuffer, 0x20), or(treeAddress, index))
+                // hashBuffer[0x40, 0x60) = the revealed secret value from calldata.
+                mstore(add(hashBuffer, 0x40), calldataload(offset))
+                // F: 96 bytes; every byte in [hashBuffer, hashBuffer + 0x60) was written above.
+                node := keccak256(hashBuffer, 0x60)
             }
-            // Algorithm 17 lines 8-19: climb the 14 siblings, which follow the secret, to this
-            // tree's root. Passing the global `index` gives _climb both things it needs: the low
-            // 14 bits are the leaf's position in its tree and choose left or right at each
-            // level, and index >> j is the node's global index at height j, which goes in the
-            // ADRS.
+            // Algorithm 17 lines 8-19: climb the 14 siblings immediately following the secret.
             node = _climb(seed, treeAddress, index, node, offset + 32, FORS_HEIGHT);
-            // Step over this tree's secret and 14 siblings: 480 bytes.
-            offset += (1 + FORS_HEIGHT) * 32;
             assembly ("memory-safe") {
-                // Algorithm 17 line 20: roots[0x40 + 32 * tree] = this tree's root.
-                // shl(5, tree) is tree * 32.
-                mstore(add(add(roots, 0x40), shl(5, tree)), node)
+                // Step over this tree's secret and 14 siblings: 15 * 32 = 480 = 0x1e0 bytes.
+                offset := add(offset, 0x1e0)
+                // Algorithm 17 line 20: store this tree's root in rootsBuffer[0x040, 0x300).
+                mstore(rootTarget, node)
+                // Advance the root cursor by one 32-byte word.
+                rootTarget := add(rootTarget, 0x20)
+                // Next FORS tree (tree < 22, so cannot overflow).
+                tree := add(tree, 1)
             }
         }
-        // Algorithm 17 lines 21-24: the ADRS for T_k is type FORS_ROOTS with the same tree and
-        // key pair, and zero in words 2 and 3.
-        uint256 rootsAddress = keyPairAddress | TYPE_FORS_ROOTS;
         assembly ("memory-safe") {
-            // roots[0x020, 0x040) = ADRS.
-            mstore(add(roots, 0x20), rootsAddress)
-            // T_k over PK.seed ‖ ADRS ‖ 22 roots: 768 bytes.
-            publicKey := keccak256(roots, 0x300)
+            // T_k over PK.seed ‖ ADRS(FORS_ROOTS) ‖ 22 roots: 768 = 0x300 bytes. Every byte in
+            // [rootsBuffer, rootsBuffer + 0x300) was written above.
+            publicKey := keccak256(rootsBuffer, 0x300)
+            // Restore the free memory pointer: rootsBuffer is scratch that does not escape.
+            mstore(0x40, rootsBuffer)
         }
     }
 
@@ -432,82 +435,168 @@ contract SlhDsaKeccakSigner {
     {
         // Memory-safe: all writes are at and after the free memory pointer, which is left
         // unchanged. Nothing is called from inside this block, so nothing else uses that memory
-        // while it runs.
+        // while it runs. Every byte of both hashBuffer[0x00, 0x60) and endsBuffer[0x00, 0x8a0)
+        // is written before hashing, so pre-existing dirty memory cannot affect the result.
         assembly ("memory-safe") {
-            // seed ‖ ADRS ‖ one chain value, then seed ‖ ADRS ‖ the 67 chain ends.
-            //
-            // Two inputs, side by side:
-            //   buffer[0x00, 0x60)   the F input for one chain step (96 bytes)
-            //   ends[0x000, 0x8a0)   the T_len input (32 + 32 + 67 * 32 = 2208 = 0x8a0 bytes)
-            // ends starts at buffer + 0x60, exactly where the F input stops, so they do not
-            // overlap.
-            let buffer := mload(0x40)
-            let ends := add(buffer, 0x60)
-            // buffer[0x00, 0x20) = PK.seed, for every chain step.
-            mstore(buffer, seed)
-            // ends[0x000, 0x020) = PK.seed, for the final compression.
-            mstore(ends, seed)
+            // Two contiguous scratch buffers, side by side:
+            //   hashBuffer[0x00, 0x60)   the F input for one chain step (96 bytes):
+            //                              [0x00, 0x20) PK.seed
+            //                              [0x20, 0x40) ADRS (WOTS_HASH, chain, step)
+            //                              [0x40, 0x60) current chain value
+            //   endsBuffer[0x00, 0x8a0)  the T_len input (32 + 32 + 67 * 32 = 2208 = 0x8a0 bytes):
+            //                              [0x00, 0x20) PK.seed
+            //                              [0x20, 0x40) ADRS (WOTS_PK)
+            //                              [0x40, 0x8a0) 67 chain ends
+            // endsBuffer starts at hashBuffer + 0x60, right where hashBuffer stops, so they do
+            // not overlap.
+            let hashBuffer := mload(0x40)
+            let addressSlot := add(hashBuffer, 0x20)
+            let valueSlot := add(hashBuffer, 0x40)
+            let endsBuffer := add(hashBuffer, 0x60)
 
-            // Running sum of (15 - digit) over the 64 message digits: at most 64 * 15 = 960,
-            // which is 10 bits and so fits the 3 hex digits (12 bits) it is signed as.
-            let checksum := 0
-            // One iteration per chain. Chains 0..63 carry the message, 64..66 the checksum.
-            for { let chain := 0 } lt(chain, 67) { chain := add(chain, 1) } {
-                // The 64 hex digits of the message, then the 3 of the sum of (15 - digit).
-                let digit
-                switch lt(chain, 64)
-                case 1 {
-                    // Algorithm 8 line 4, msg = base_2b(M, 4, 64): digit `chain` is the
-                    // chain-th hex digit of the message, most significant first. Digit 0 is
-                    // bits 252..255, so digit i is the word shifted right by 252 - 4 * i.
-                    // shl(2, chain) is 4 * chain, at most 252, so the subtraction cannot
-                    // underflow.
-                    digit := and(shr(sub(252, shl(2, chain)), message), 0xf)
-                    // Algorithm 8 lines 5-7: csum += w - 1 - msg[i]. digit <= 15, so no
-                    // underflow.
-                    checksum := add(checksum, sub(15, digit))
-                }
-                default {
-                    // Algorithm 8 lines 8-10. FIPS 205 shifts csum left by 4, writes it as 2
-                    // big-endian bytes and takes the first 3 hex digits of those 16 bits. Those
-                    // are bits 15..4 of (csum << 4), which are bits 11..0 of csum. So:
-                    //   chain 64: bits 11..8 of csum   shift by 4 * (66 - 64) = 8
-                    //   chain 65: bits  7..4           shift by 4
-                    //   chain 66: bits  3..0           shift by 0
-                    // All 64 message digits were processed before the first of these runs,
-                    // because the loop visits the chains in order, so csum is final here.
-                    digit := and(shr(shl(2, sub(66, chain)), checksum), 0xf)
-                }
+            // hashBuffer[0x00, 0x20) = PK.seed, reused across every chain step.
+            mstore(hashBuffer, seed)
+            // endsBuffer[0x00, 0x20) = PK.seed, for the final T_len compression.
+            mstore(endsBuffer, seed)
+            // Algorithm 8 lines 15-18: ADRS for T_len is type WOTS_PK with the same layer, tree,
+            // and key pair, and zero in words 2 and 3. keyPairAddress has a zero type field, so
+            // OR sets it cleanly.
+            mstore(add(endsBuffer, 0x20), or(keyPairAddress, TYPE_WOTS_PK))
 
-                // The signature's value for this chain: the chain at position `digit`.
-                let value := calldataload(offset)
-                // Advance to the next chain's value. `offset` is this function's own copy.
+            // Write cursor stepping across all 67 chain ends in endsBuffer[0x40, 0x8a0).
+            // Chains 0..63 (message) land in [endsTarget, checksumStart); chains 64..66 (checksum)
+            // land in [checksumStart, endsEnd).
+            let endsTarget := add(endsBuffer, 0x40)
+            let checksumStart := add(endsTarget, 0x800)
+            let endsEnd := add(endsTarget, 0x860)
+
+            // ADRS base for the current chain: type WOTS_HASH (0), layer/tree/keyPair from the
+            // caller, word 2 = chain address (starting at 0, incremented by 1 << 32 per chain),
+            // word 3 = 0 (hash address OR-ed in per chain).
+            let chainAddress := keyPairAddress
+            // Left-aligned stream of 4-bit digits: first the 64 message nibbles, then the 3
+            // checksum nibbles loaded at chain 64.
+            let remainingMessage := message
+            // Running checksum = sum_{i=0}^{63} (15 - digit_i) = 960 - sum_{i=0}^{63} digit_i.
+            // Each of the 64 message digits is in [0, 15], so after chain 63 the checksum is in
+            // [0, 960], fitting strictly in 10 bits (< 2^12 = 3 hex digits).
+            let checksum := 960
+
+            // One iteration per chain: 64 message chains followed by 3 checksum chains (67 total).
+            for {} iszero(eq(endsTarget, endsEnd)) { endsTarget := add(endsTarget, 0x20) } {
+                // Algorithm 8 lines 8-10: on entry to chain 64, all 64 message digits have been
+                // subtracted from checksum. FIPS 205 shifts checksum left by 4 into 16 bits and
+                // reads the top 3 hex digits, which are bits 11..0 of checksum. Shifting left by
+                // 256 - 12 = 244 aligns those 3 hex digits at the MSB of remainingMessage.
+                if eq(endsTarget, checksumStart) { remainingMessage := shl(244, checksum) }
+
+                // Algorithm 8 line 4: extract the next 4-bit digit from bits 255..252 (0..15).
+                let digit := shr(252, remainingMessage)
+                // Shift remainingMessage left by 4 bits to expose the next digit at the MSB.
+                remainingMessage := shl(4, remainingMessage)
+                // Algorithm 8 lines 5-7: subtract digit from checksum. During chains 0..63,
+                // checksum stays in [0, 960] because 64 * 15 = 960. During chains 64..66,
+                // checksum = 256*a + 16*b + c >= a + b + c (since 255*a + 15*b >= 0), so this
+                // subtraction never underflows even at checksum = 0, and checksum is unused after
+                // chain 64.
+                checksum := sub(checksum, digit)
+
+                // The signature's revealed value for this chain at position `digit`.
+                let chainValue := calldataload(offset)
+                // Advance to the next chain's value in calldata.
                 offset := add(offset, 0x20)
-                // ADRS for this chain's steps: type WOTS_HASH (0), key pair from the caller,
-                // word 2 = chain address (< 67). Word 3, the hash address, is OR-ed in per step.
-                let chainAddress := or(keyPairAddress, shl(32, chain))
-                // Algorithm 8 line 13, tmp[i] = chain(sig[i], msg[i], w - 1 - msg[i]), with
-                // Algorithm 5 inlined: for j from digit to 14, value = F(PK.seed, ADRS with hash
-                // address j, value). That is 15 - digit steps and ends at position 15. A digit
-                // of 15 runs no steps: the signature value is already the chain's end.
-                // `digit` is reused as the loop counter j.
-                for {} lt(digit, 15) { digit := add(digit, 1) } {
-                    // buffer[0x20, 0x40) = ADRS with the hash address = current position.
-                    mstore(add(buffer, 0x20), or(chainAddress, digit))
-                    // buffer[0x40, 0x60) = the value at that position.
-                    mstore(add(buffer, 0x40), value)
-                    // F: 96 bytes. The result is the value at the next position.
-                    value := keccak256(buffer, 0x60)
+                // ADRS for the first step of this chain: word 3 = digit (0..15). Since word 3 of
+                // chainAddress is 0, OR sets it cleanly.
+                let stepAddress := or(chainAddress, digit)
+                // Algorithm 8 line 13, Algorithm 5 (chain): remaining steps = 15 - digit (0..15),
+                // executing F at hash addresses digit, digit + 1, ..., 14. Decomposing
+                // remainingSteps into its 4 binary bits (1, 2, 4, 8) runs the exact same sequence
+                // of hash addresses straight-line with no inner loop control overhead. Since
+                // digit + remainingSteps = 15, stepAddress's low 32 bits never exceed 15 and can
+                // never carry into ADRS word 2 (bit 32).
+                let remainingSteps := sub(15, digit)
+
+                // Bit 0: execute 1 chain step if remainingSteps is odd.
+                if and(remainingSteps, 1) {
+                    mstore(addressSlot, stepAddress)
+                    mstore(valueSlot, chainValue)
+                    chainValue := keccak256(hashBuffer, 0x60)
+                    stepAddress := add(stepAddress, 1)
                 }
-                // ends[0x40 + 32 * chain] = this chain's end.
-                mstore(add(add(ends, 0x40), shl(5, chain)), value)
+                // Bit 1: execute 2 consecutive chain steps.
+                if and(remainingSteps, 2) {
+                    mstore(addressSlot, stepAddress)
+                    mstore(valueSlot, chainValue)
+                    chainValue := keccak256(hashBuffer, 0x60)
+                    stepAddress := add(stepAddress, 1)
+                    mstore(addressSlot, stepAddress)
+                    mstore(valueSlot, chainValue)
+                    chainValue := keccak256(hashBuffer, 0x60)
+                    stepAddress := add(stepAddress, 1)
+                }
+                // Bit 2: execute 4 consecutive chain steps.
+                if and(remainingSteps, 4) {
+                    mstore(addressSlot, stepAddress)
+                    mstore(valueSlot, chainValue)
+                    chainValue := keccak256(hashBuffer, 0x60)
+                    stepAddress := add(stepAddress, 1)
+                    mstore(addressSlot, stepAddress)
+                    mstore(valueSlot, chainValue)
+                    chainValue := keccak256(hashBuffer, 0x60)
+                    stepAddress := add(stepAddress, 1)
+                    mstore(addressSlot, stepAddress)
+                    mstore(valueSlot, chainValue)
+                    chainValue := keccak256(hashBuffer, 0x60)
+                    stepAddress := add(stepAddress, 1)
+                    mstore(addressSlot, stepAddress)
+                    mstore(valueSlot, chainValue)
+                    chainValue := keccak256(hashBuffer, 0x60)
+                    stepAddress := add(stepAddress, 1)
+                }
+                // Bit 3: execute 8 consecutive chain steps (the final step does not need to
+                // increment stepAddress).
+                if and(remainingSteps, 8) {
+                    mstore(addressSlot, stepAddress)
+                    mstore(valueSlot, chainValue)
+                    chainValue := keccak256(hashBuffer, 0x60)
+                    stepAddress := add(stepAddress, 1)
+                    mstore(addressSlot, stepAddress)
+                    mstore(valueSlot, chainValue)
+                    chainValue := keccak256(hashBuffer, 0x60)
+                    stepAddress := add(stepAddress, 1)
+                    mstore(addressSlot, stepAddress)
+                    mstore(valueSlot, chainValue)
+                    chainValue := keccak256(hashBuffer, 0x60)
+                    stepAddress := add(stepAddress, 1)
+                    mstore(addressSlot, stepAddress)
+                    mstore(valueSlot, chainValue)
+                    chainValue := keccak256(hashBuffer, 0x60)
+                    stepAddress := add(stepAddress, 1)
+                    mstore(addressSlot, stepAddress)
+                    mstore(valueSlot, chainValue)
+                    chainValue := keccak256(hashBuffer, 0x60)
+                    stepAddress := add(stepAddress, 1)
+                    mstore(addressSlot, stepAddress)
+                    mstore(valueSlot, chainValue)
+                    chainValue := keccak256(hashBuffer, 0x60)
+                    stepAddress := add(stepAddress, 1)
+                    mstore(addressSlot, stepAddress)
+                    mstore(valueSlot, chainValue)
+                    chainValue := keccak256(hashBuffer, 0x60)
+                    stepAddress := add(stepAddress, 1)
+                    mstore(addressSlot, stepAddress)
+                    mstore(valueSlot, chainValue)
+                    chainValue := keccak256(hashBuffer, 0x60)
+                }
+
+                // Increment ADRS word 2 (chain address) by 1 for the next chain. This runs 67
+                // times (word 2 goes 0..67 < 2^32), so it never carries into word 1 (bit 64).
+                chainAddress := add(chainAddress, 0x100000000)
+                // Store this chain's end at endsBuffer[0x40 + 32 * chain].
+                mstore(endsTarget, chainValue)
             }
-            // Algorithm 8 lines 15-18: the ADRS for T_len is type WOTS_PK with the same layer,
-            // tree and key pair, and zero in words 2 and 3. keyPairAddress has a zero type
-            // field, so OR sets it.
-            mstore(add(ends, 0x20), or(keyPairAddress, TYPE_WOTS_PK))
-            // T_len over PK.seed ‖ ADRS ‖ 67 ends: 2208 bytes.
-            publicKey := keccak256(ends, 0x8a0)
+            // Algorithm 8 lines 15-18: T_len over PK.seed ‖ ADRS(WOTS_PK) ‖ 67 ends (2208 bytes).
+            publicKey := keccak256(endsBuffer, 0x8a0)
         }
     }
 
@@ -528,36 +617,43 @@ contract SlhDsaKeccakSigner {
         returns (bytes32 root)
     {
         // Memory-safe: writes 128 bytes at the free memory pointer and leaves the pointer
-        // unchanged. When called from _forsPublicKey the pointer is already past the roots.
+        // unchanged. When called from _forsPublicKey the pointer is already past rootsBuffer.
+        // Every byte in [hashBuffer, hashBuffer + 0x80) is written before each keccak256, so
+        // dirty scratch memory cannot affect the result.
         assembly ("memory-safe") {
             // The H input, 128 bytes: PK.seed ‖ ADRS ‖ left child ‖ right child.
-            let buffer := mload(0x40)
-            // buffer[0x00, 0x20) = PK.seed.
-            mstore(buffer, seed)
-            // `level` is the height of the node being computed: 1 up to and including `height`.
-            // The condition is "not (level > height)", i.e. level <= height.
-            for { let level := 1 } iszero(gt(level, height)) { level := add(level, 1) } {
-                // The sibling at height level - 1, next in the signature.
-                let sibling := calldataload(offset)
+            let hashBuffer := mload(0x40)
+            let addressSlot := add(hashBuffer, 0x20)
+            let leftSlot := add(hashBuffer, 0x40)
+            let rightSlot := add(hashBuffer, 0x60)
+
+            // hashBuffer[0x00, 0x20) = PK.seed, reused across all `height` levels.
+            mstore(hashBuffer, seed)
+            // Running ADRS with word 2 = parent height (0 initially, incremented to 1..height)
+            // and word 3 = 0 (parent index OR-ed in each level).
+            let parentAddress := nodeAddress
+
+            // Climb `height` levels (14 for FORS, 8 for XMSS).
+            for {} height { height := sub(height, 1) } {
+                // Increment ADRS word 2 (tree height) by 1. height <= 14 < 2^32, so this cannot
+                // carry into word 1 (bit 64).
+                parentAddress := add(parentAddress, 0x100000000)
+                // Branchless left/right placement: bit 0 of `index` is 0 if `node` is a left child
+                // (childOffset = 0: node -> leftSlot, sibling -> rightSlot) and 1 if `node` is a
+                // right child (childOffset = 0x20: node -> rightSlot, sibling -> leftSlot).
+                let childOffset := shl(5, and(index, 1))
+                // Parent's index at the next level up: index >> 1. Fits strictly in word 3
+                // (< 2^19 for FORS, < 2^8 for XMSS), so OR cannot overlap word 2.
+                index := shr(1, index)
+                // hashBuffer[0x20, 0x40) = ADRS of the parent node.
+                mstore(addressSlot, or(parentAddress, index))
+                // hashBuffer[0x40, 0x80) = (node, sibling) or (sibling, node) per childOffset.
+                mstore(add(leftSlot, childOffset), node)
+                mstore(sub(rightSlot, childOffset), calldataload(offset))
+                // Advance to the next sibling in calldata.
                 offset := add(offset, 0x20)
-                // buffer[0x20, 0x40) = ADRS of the parent: word 2 = its height (level, at bit
-                // 32), word 3 = its index (index >> level). FIPS 205 writes the two cases as
-                // index / 2 and (index - 1) / 2 applied repeatedly; both are a right shift.
-                mstore(add(buffer, 0x20), or(nodeAddress, or(shl(32, level), shr(level, index))))
-                // Bit (level - 1) of index: is the current node a left or a right child?
-                switch and(shr(sub(level, 1), index), 1)
-                case 0 {
-                    // Left child: parent = H(node ‖ sibling).
-                    mstore(add(buffer, 0x40), node)
-                    mstore(add(buffer, 0x60), sibling)
-                }
-                default {
-                    // Right child: parent = H(sibling ‖ node).
-                    mstore(add(buffer, 0x40), sibling)
-                    mstore(add(buffer, 0x60), node)
-                }
                 // H: 128 bytes.
-                node := keccak256(buffer, 0x80)
+                node := keccak256(hashBuffer, 0x80)
             }
             // After `height` levels, node is the tree's root.
             root := node
