@@ -9,10 +9,16 @@
 //!   CPU:    leaves l..2048, FORS trees s..22, and the last hash call of
 //!           the device's leaves, from its chain ends
 //!
-//! with s = 0 unless l = 2048. The cut follows the machine: it tries a step
-//! toward whichever side finished clearly first, and takes the step back if
-//! the next signature was slower for it. It changes how long signing takes,
-//! never what is signed, and it is steered by nothing secret.
+//! with s = 0 unless l = 2048. The cut starts with everything on the device
+//! and follows the machine: it tries a step toward whichever side finished
+//! clearly first, and takes the step back if the next signature was slower
+//! for it. It changes how long signing takes, never what is signed, and it is
+//! steered by nothing secret.
+//!
+//! `Signer` runs its second computation of what gets signed on the same CPU
+//! threads at the same time (`Backend::cpu_pool`), which is why the device is
+//! given everything to start with. That computation is a whole pass on the
+//! CPU, so signing with a device takes at least as long as it does.
 //!
 //! The CPU side runs on its own thread pool, one thread short of the
 //! machine's cores: the OpenCL driver feeds the device from a thread of this
@@ -147,7 +153,9 @@ impl OpenCl {
                 .ok_or_else(|| Error::OpenCl("this machine has no OpenCL device".into()))?,
         };
         let (device_leaves, device_fors_trees, adaptive) = match split {
-            Split::Adaptive => (SIGNATURE_LEAVES, 0, true),
+            // Everything: `Signer` keeps the CPU busy with the second
+            // computation for as long as the device takes over all of the first.
+            Split::Adaptive => (SIGNATURE_LEAVES, FORS_TREES, true),
             Split::Fixed {
                 xmss_leaves,
                 fors_trees,
@@ -353,6 +361,10 @@ impl Backend for OpenCl {
             self.name,
             self.pool.current_num_threads()
         )
+    }
+
+    fn cpu_pool(&self) -> Option<Arc<ThreadPool>> {
+        Some(Arc::clone(&self.pool))
     }
 
     /// Key generation: one tree. The device's threads are slow one by one,

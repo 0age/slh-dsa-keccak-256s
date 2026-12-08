@@ -62,6 +62,8 @@ pub enum Error {
     KeyCheck,
     /// The operating system's random source failed.
     Random(String),
+    /// A thread of the signer panicked.
+    Thread,
 }
 
 impl fmt::Display for Error {
@@ -78,6 +80,7 @@ impl fmt::Display for Error {
             ),
             Error::KeyCheck => write!(f, "the key's public root is not the root its seeds derive"),
             Error::Random(message) => write!(f, "the system random source failed: {message}"),
+            Error::Thread => write!(f, "a thread of the signer panicked"),
         }
     }
 }
@@ -220,8 +223,24 @@ impl Signer {
         let digest = scheme::message_digest(&randomizer, &public.seed, &public.root, hash);
         let selection = Selection::new(&digest);
 
-        let material = self.backend.material(&key.secret_seed, &public.seed, &selection)?;
-        let twin = backend::twin_material(&key.secret_seed, &public.seed, &selection);
+        // The second computation runs beside the backend's, on the backend's
+        // own CPU threads if it has some: a device takes more of the first
+        // while the CPU is busy with the second.
+        let pool = self.backend.cpu_pool();
+        let backend = &mut self.backend;
+        let (material, twin) = std::thread::scope(|scope| {
+            let twin = scope.spawn(|| {
+                let twin = || backend::twin_material(&key.secret_seed, &public.seed, &selection);
+                match &pool {
+                    Some(pool) => pool.install(twin),
+                    None => twin(),
+                }
+            });
+            let material = backend.material(&key.secret_seed, &public.seed, &selection);
+            (material, twin.join())
+        });
+        let twin = twin.map_err(|_| Error::Thread)?;
+        let material = material?;
         let signature = scheme::assemble(
             &key.secret_seed,
             &public.seed,

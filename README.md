@@ -7,7 +7,7 @@ The scheme is SLH-DSA-SHAKE-256s (FIPS 205) with every SHAKE256 call replaced by
 | | CPU (the default) | `--gpu` |
 |---|---|---|
 | Key generation | 1.4 ms | 1.3 ms |
-| Signing, including its own checks | 27.2 ms | 20.3 ms |
+| Signing, including its own checks | 27.2 ms | 14.8 ms |
 | Verification | 0.30 ms | 0.30 ms |
 
 Medians on an Apple M5 Pro (20-core GPU, 18 CPU cores), from `slh-dsa-keccak bench`.
@@ -61,7 +61,7 @@ slh-dsa-keccak bench [--iterations <n>]
 slh-dsa-keccak devices
 ```
 
-`keygen`, `sign` and `bench` hash on the CPU cores. In a build with the `opencl` feature, `--gpu` adds the first OpenCL GPU, and `--device <n>` one picked from `devices`. Either is about a quarter faster at signing and puts SK.seed on that device while a call runs, which is why it is not the default.
+`keygen`, `sign` and `bench` hash on the CPU cores. In a build with the `opencl` feature, `--gpu` adds the first OpenCL GPU, and `--device <n>` one picked from `devices`. Either is nearly twice as fast at signing and puts SK.seed on that device while a call runs, which is why it is not the default.
 
 The key file is one JSON object, created with mode 0600 and never written over. `keygen` prints the public key, the contract's two constructor arguments.
 
@@ -100,7 +100,7 @@ Security rests on keccak256 where the standard rests on SHAKE256. The two share 
 
 - A signature's digest names all of its work (8 XMSS trees, 22 FORS trees), and none of it waits on another part, so it spreads over every core.
 - The CPU hashes two independent inputs at a time with the ARMv8.2 SHA3 instructions, about 2.3 times the speed of one at a time. Without those instructions CPU signing is about 2.5 times slower.
-- With `--gpu` the device runs the WOTS+ chains (about 450 million keccak permutations a second on the M5 Pro) while the CPU builds the FORS trees and makes each leaf's last hash. The cut between them adapts to whichever side finishes first, and one core stays free to feed the device.
+- With `--gpu` the device runs the WOTS+ chains and builds the FORS trees (about 450 million keccak permutations a second on the M5 Pro) while the CPU makes the second computation of what gets signed. The cut between device and CPU adapts to whichever side finishes first, and one core stays free to feed the device. The second computation is a whole pass on the CPU, so a device cannot make signing faster than that pass.
 - Verification is 4,400 hash calls and always runs on the CPU.
 
 ## Security considerations
