@@ -1,8 +1,9 @@
 //! Where the bulk tree hashing runs. Key generation needs the 256 leaves of
 //! the top tree (about 275,000 hash calls); a signature needs the leaves of
 //! the 8 trees on its path and 22 FORS trees (about 3.3 million). Nothing a
-//! backend returns is trusted: `Signer` verifies every signature on the CPU
-//! before returning it.
+//! backend returns is trusted: `Signer` computes every value a WOTS+ key signs
+//! a second time on the CPU (`twin_material`) and verifies every signature
+//! there before returning it.
 
 use std::ops::Range;
 
@@ -60,6 +61,23 @@ impl Backend for Cpu {
             xmss_leaves,
             fors_paths,
         })
+    }
+}
+
+/// A second computation, on the CPU whatever the backend, of the part of a
+/// signature's material that decides what its WOTS+ keys sign: the 22 FORS
+/// paths and the leaves of the 7 trees below the top one. The top tree's root
+/// is signed by nothing and is checked against PK.root by verification.
+pub fn twin_material(secret_seed: &Hash, public_seed: &Hash, selection: &Selection) -> Material {
+    let trees = selection.path().map(|(layer, tree, _)| (layer, tree));
+    let trees = &trees[..trees.len() - 1];
+    let (xmss_leaves, fors_paths) = rayon::join(
+        || xmss_leaves(secret_seed, public_seed, trees, 0..trees.len() * TREE_LEAVES),
+        || fors_paths(secret_seed, public_seed, selection, 0..FORS_TREES),
+    );
+    Material {
+        xmss_leaves,
+        fors_paths,
     }
 }
 

@@ -2,12 +2,12 @@
 
 Key generation, signing and verification for [`SlhDsaKeccakSigner.sol`](src/SlhDsaKeccakSigner.sol), in Rust. The tree hashing runs on the CPU cores, and with `--gpu` on an OpenCL device beside them.
 
-The scheme is SLH-DSA-SHAKE-256s (FIPS 205) with every SHAKE256 call replaced by keccak256, over a bare 32-byte hash. It differs from the standard's parameter set in three places, listed [below](#where-it-leaves-fips-205). A signature is 29,792 bytes and costs about 3.3 million hash calls to make and about 4,400 to check.
+The scheme is SLH-DSA-SHAKE-256s (FIPS 205) with every SHAKE256 call replaced by keccak256, over a bare 32-byte hash. It differs from the standard's parameter set in three places, listed [below](#where-it-leaves-fips-205). A signature is 29,792 bytes and costs about 6.3 million hash calls to make, nearly half of them a second computation that guards against faults, and about 4,400 to check.
 
 | | CPU (the default) | `--gpu` |
 |---|---|---|
 | Key generation | 1.4 ms | 1.3 ms |
-| Signing, including its own verification | 14.4 ms | 6.6 ms |
+| Signing, including its own checks | 27.2 ms | 20.3 ms |
 | Verification | 0.30 ms | 0.30 ms |
 
 Medians on an Apple M5 Pro (20-core GPU, 18 CPU cores), from `slh-dsa-keccak bench`.
@@ -61,7 +61,7 @@ slh-dsa-keccak bench [--iterations <n>]
 slh-dsa-keccak devices
 ```
 
-`keygen`, `sign` and `bench` hash on the CPU cores. In a build with the `opencl` feature, `--gpu` adds the first OpenCL GPU, and `--device <n>` one picked from `devices`. Either is about twice as fast at signing and puts SK.seed on that device while a call runs, which is why it is not the default.
+`keygen`, `sign` and `bench` hash on the CPU cores. In a build with the `opencl` feature, `--gpu` adds the first OpenCL GPU, and `--device <n>` one picked from `devices`. Either is about a quarter faster at signing and puts SK.seed on that device while a call runs, which is why it is not the default.
 
 The key file is one JSON object, created with mode 0600 and never written over. `keygen` prints the public key, the contract's two constructor arguments.
 
@@ -105,7 +105,8 @@ Security rests on keccak256 where the standard rests on SHAKE256. The two share 
 
 ## Security considerations
 
-- Every signature is verified on the CPU before it is returned, and wiped if it fails. A hashing fault could otherwise make a one-time WOTS+ key sign two different values, which is enough to forge.
+- Every value a WOTS+ key signs (the FORS public key and the roots of the 7 trees below the top one) is computed twice, the second time on the CPU alone, and nothing is signed unless the two agree. A hashing fault could otherwise make a one-time WOTS+ key sign two different values, which is enough to forge, and verification does not catch it: a wrong root comes with an authentication path that agrees with it. The second computation about doubles the hashing of a signature.
+- Every signature is then verified on the CPU before it is returned, and wiped if it fails.
 - `keygen` derives the public root twice, the second time on the CPU alone. `sign` checks a key file's root against its seeds first.
 - Work counts, branches and memory accesses do not depend on secrets. Which CPU hash calls are paired depends on tree positions and on digits the signature reveals. The CPU code is written to be constant-time but has not been measured for it.
 - Randomness comes from the operating system. Signing is hedged: fresh randomness per signature, and a repeated value only repeats the signature.
