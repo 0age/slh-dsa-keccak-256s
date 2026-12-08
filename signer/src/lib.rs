@@ -13,11 +13,15 @@
 //!
 //! What keeps a fast signer safe:
 //!
-//! - `Signer::sign` verifies every signature on the CPU, with code that
-//!   shares nothing with the device, before returning it. A device fault
-//!   could otherwise make a one-time WOTS+ key sign a wrong root now and the
-//!   right one later, which is enough to forge. A signature that fails is
-//!   wiped and never returned.
+//! - `Signer::sign` computes every value a WOTS+ key is about to sign (the
+//!   FORS public key and the roots of the 7 trees below the top one) twice,
+//!   the second time on the CPU alone, and signs only if the two agree. A
+//!   fault could otherwise make a one-time WOTS+ key sign a wrong root now
+//!   and the right one later, which is enough to forge, in a signature that
+//!   still verifies: a wrong root comes with a path that agrees with it.
+//! - It then verifies every signature on the CPU, with code that shares
+//!   nothing with the device, before returning it. A signature that fails
+//!   either check is wiped and never returned.
 //! - The work a backend does never depends on a secret: fixed counts, no
 //!   secret-dependent branch or memory access. The only variable-length work,
 //!   the WOTS+ signing chains, depends on the value being signed, which the
@@ -49,6 +53,9 @@ pub enum Error {
     /// The OpenCL platform, device, compiler or a command failed, or this
     /// build has no OpenCL backend.
     OpenCl(String),
+    /// Two computations of a value a WOTS+ key was about to sign disagreed.
+    /// Nothing was signed with that key and nothing was returned.
+    RootCheck,
     /// A freshly made signature did not verify. It was wiped, not returned.
     SignatureCheck,
     /// A key's public root is not the root its seeds derive.
@@ -61,6 +68,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::OpenCl(message) => write!(f, "OpenCL: {message}"),
+            Error::RootCheck => write!(
+                f,
+                "two computations of a tree root or of the FORS public key disagree; nothing was signed"
+            ),
             Error::SignatureCheck => write!(
                 f,
                 "the signature does not verify under the key that made it; it was not returned"
@@ -210,7 +221,18 @@ impl Signer {
         let selection = Selection::new(&digest);
 
         let material = self.backend.material(&key.secret_seed, &public.seed, &selection)?;
-        let mut signature = scheme::assemble(&key.secret_seed, &public.seed, &randomizer, &selection, &material);
+        let twin = backend::twin_material(&key.secret_seed, &public.seed, &selection);
+        let signature = scheme::assemble(
+            &key.secret_seed,
+            &public.seed,
+            &randomizer,
+            &selection,
+            &material,
+            &twin,
+        );
+        let Some(mut signature) = signature else {
+            return Err(Error::RootCheck);
+        };
         if !verify(&public.seed, &public.root, hash, &signature) {
             signature.zeroize();
             return Err(Error::SignatureCheck);

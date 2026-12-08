@@ -646,36 +646,70 @@ pub fn verify(public_seed: &Hash, public_root: &Hash, hash: &Hash, signature: &[
     node == *public_root
 }
 
-/// The bulk hashing of one signature, from a `Backend`.
+/// The bulk hashing of one signature, from a `Backend`, or its second
+/// computation (`backend::twin_material`).
 pub struct Material {
-    /// The 256 leaves of each of the 8 XMSS trees on the path, lowest layer first.
+    /// The 256 leaves of each of the 8 XMSS trees on the path, lowest layer
+    /// first. The second computation leaves out the top tree.
     pub xmss_leaves: Vec<Hash>,
     /// For each FORS tree, the 14 siblings of the selected leaf, lowest first.
     pub fors_paths: Vec<Hash>,
 }
 
-/// Algorithm 19 from line 11, given the bulk hashing: the signature bytes.
-/// The caller must verify the result before releasing it.
+/// SIG_FORS (Algorithm 16) from the authentication paths: each tree's selected
+/// secret and its 14 siblings.
+fn fors_signature(tweak: &Tweak, secret_seed: &Hash, selection: &Selection, paths: &[Hash]) -> Vec<u8> {
+    assert_eq!(paths.len(), FORS_TREES * FORS_HEIGHT);
+    let mut signature = Vec::with_capacity(FORS_LENGTH);
+    for (tree, path) in paths.chunks_exact(FORS_HEIGHT).enumerate() {
+        let index = (tree as u32) << FORS_HEIGHT | selection.fors_indices[tree];
+        signature.extend_from_slice(&fors_secret(tweak, secret_seed, selection.tree, selection.leaf, index));
+        signature.extend_from_slice(path.as_flattened());
+    }
+    signature
+}
+
+/// The values the WOTS+ keys on the path sign, lowest layer first: the FORS
+/// public key, then the root of each tree in `xmss_leaves` but the last layer's,
+/// which nothing signs. `xmss_leaves` holds 7 or 8 trees.
+fn signed_values(tweak: &Tweak, selection: &Selection, fors: &[u8], xmss_leaves: &[Hash]) -> Vec<Hash> {
+    let steps = selection.path();
+    let mut values = vec![fors_public_key_from_signature(tweak, fors, selection)];
+    values.par_extend(
+        steps[..LAYERS - 1]
+            .par_iter()
+            .zip(xmss_leaves.par_chunks_exact(TREE_LEAVES))
+            .map(|((layer, tree, leaf), leaves)| xmss_root_and_path(tweak, leaves, *layer, *tree, *leaf).0),
+    );
+    values
+}
+
+/// Algorithm 19 from line 11, given the bulk hashing done twice: the signature
+/// bytes, or None if the two disagree on a value a WOTS+ key would sign.
+///
+/// `material` makes the signature. `twin` is a second computation of the 22
+/// FORS paths and of the leaves of the 7 trees below the top one, from which
+/// each signed value is derived again before any WOTS+ key signs. A wrong
+/// tree root can come with an authentication path that agrees with it, and
+/// the signature then verifies, so verification cannot stand in for this.
+/// The caller must still verify the result before releasing it: that is what
+/// checks the top tree's root, the chains and the paths.
 pub fn assemble(
     secret_seed: &Hash,
     public_seed: &Hash,
     randomizer: &Hash,
     selection: &Selection,
     material: &Material,
-) -> Vec<u8> {
+    twin: &Material,
+) -> Option<Vec<u8>> {
     assert_eq!(material.xmss_leaves.len(), LAYERS * TREE_LEAVES);
-    assert_eq!(material.fors_paths.len(), FORS_TREES * FORS_HEIGHT);
+    assert_eq!(twin.xmss_leaves.len(), (LAYERS - 1) * TREE_LEAVES);
     let tweak = Tweak::new(public_seed);
 
     let mut signature = Vec::with_capacity(SIGNATURE_LENGTH);
     signature.extend_from_slice(randomizer);
-    for (tree, path) in material.fors_paths.chunks_exact(FORS_HEIGHT).enumerate() {
-        let index = (tree as u32) << FORS_HEIGHT | selection.fors_indices[tree];
-        signature.extend_from_slice(&fors_secret(&tweak, secret_seed, selection.tree, selection.leaf, index));
-        signature.extend_from_slice(path.as_flattened());
-    }
+    signature.extend_from_slice(&fors_signature(&tweak, secret_seed, selection, &material.fors_paths));
 
-    // Each layer signs the root below it, starting from the FORS public key.
     // The 8 trees are independent of what is signed, so their roots come
     // first, and then the 8 WOTS+ signatures are independent of each other.
     let steps = selection.path();
@@ -684,8 +718,18 @@ pub fn assemble(
         .zip(material.xmss_leaves.par_chunks_exact(TREE_LEAVES))
         .map(|((layer, tree, leaf), leaves)| xmss_root_and_path(&tweak, leaves, *layer, *tree, *leaf))
         .collect();
+    // Each layer signs the root below it, starting from the FORS public key.
     let mut messages = vec![fors_public_key_from_signature(&tweak, &signature[N..], selection)];
     messages.extend(trees[..LAYERS - 1].iter().map(|(root, _)| *root));
+
+    let mut twin_fors = fors_signature(&tweak, secret_seed, selection, &twin.fors_paths);
+    let agree = messages == signed_values(&tweak, selection, &twin_fors, &twin.xmss_leaves);
+    twin_fors.zeroize();
+    if !agree {
+        signature.zeroize();
+        return None;
+    }
+
     let mut chains: Vec<[Hash; WOTS_CHAINS]> = steps
         .par_iter()
         .zip(&messages)
@@ -709,7 +753,7 @@ pub fn assemble(
         // does not verify.
         chains.zeroize();
     }
-    signature
+    Some(signature)
 }
 
 // These compare with keccak256, which a fips205_check build does not use.

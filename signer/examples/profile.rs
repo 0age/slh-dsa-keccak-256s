@@ -3,7 +3,7 @@
 //! the CPU verification.
 use std::time::Instant;
 
-use slh_dsa_keccak::backend::{Backend, Cpu};
+use slh_dsa_keccak::backend::{twin_material, Backend, Cpu};
 use slh_dsa_keccak::opencl::{OpenCl, Split};
 use slh_dsa_keccak::scheme::{assemble, message_digest, verify, Selection};
 
@@ -43,8 +43,9 @@ fn main() {
             let start = Instant::now();
             let made = backend.material(&secret_seed, &public_seed, &selection).unwrap();
             material.push(start.elapsed());
+            let twin = twin_material(&secret_seed, &public_seed, &selection);
             let start = Instant::now();
-            let signature = assemble(&secret_seed, &public_seed, &randomizer, &selection, &made);
+            let signature = assemble(&secret_seed, &public_seed, &randomizer, &selection, &made, &twin).unwrap();
             assembly.push(start.elapsed());
             let start = Instant::now();
             verify(&public_seed, &root, &hash, &signature);
